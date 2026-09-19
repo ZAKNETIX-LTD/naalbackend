@@ -5,16 +5,12 @@ export default (sequelize, DataTypes) => {
       firstname: DataTypes.STRING,
       lastname: DataTypes.STRING,
       username: DataTypes.STRING,
-      email: DataTypes.STRING,
+      email: { type: DataTypes.STRING, unique: true },
       password: DataTypes.STRING,
-      role: DataTypes.STRING,
+      role: { type: DataTypes.STRING, defaultValue: 'user' },
+      phone: DataTypes.STRING,
     },
-    {}
-  );
-
-  User.associate = function(models) {
-    // associations go here
-  };
-
-  return User;
-};
+    {},
+  )
+  return User
+}

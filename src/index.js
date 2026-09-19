@@ -1,45 +1,37 @@
-import express from 'express';
-import passport from 'passport';
-import bodyParser from 'body-parser';
-import cors from 'cors';
+import express from 'express'
+import passport from 'passport'
+import bodyParser from 'body-parser'
+import cors from 'cors'
 import models from './models'
+import { seedDesk } from './seed'
 
-const app = express();
+const app = express()
 
-app.use(bodyParser.json());
+app.use(bodyParser.json({ limit: '8mb' }))
+app.use(cors())
+app.use(express.static(__dirname + '/public'))
 
-let port = process.env.PORT || 34567;
+const port = process.env.PORT || 34567
 
-// set the view engine to ejs
-app.set('view engine', 'ejs');
+app.use(passport.initialize())
+require('./config/passport')(passport)
 
-// make express look in the public directory for assets (css/js/img)
-app.use(express.static(__dirname + '/public'));
+app.get('/', (req, res) => res.send('NAALL API'))
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'naal-backend' }))
 
+require('./routes/auth.js')(app)
+require('./routes/public.js')(app)
+require('./routes/admin.js')(app)
+require('./routes/user.js')(app)
 
-app.use(cors());
+models.sequelize.sync({ alter: true }).then(() => {
+  seedDesk()
+    .then(() => console.log('Desk ready'))
+    .catch((err) => console.error('Seed failed', err))
+})
 
-// force: true will drop the table if it already exits
-// models.sequelize.sync({ force: true }).then(() => {
-models.sequelize.sync().then(() => {
-  console.log('Drop and Resync with {force: true}');
-});
-
-// passport middleware
-app.use(passport.initialize());
-
-// passport config
-require('./config/passport')(passport);
-
-//default route
-app.get('/', (req, res) => res.send('Hello my World'));
-
-require('./routes/user.js')(app);
-
-//create a server
-var server = app.listen(port, function() {
-  var host = server.address().address;
-  var port = server.address().port;
-
-  console.log('App listening at http://%s:%s', host, port);
-});
+const server = app.listen(port, () => {
+  const host = server.address().address
+  const listenPort = server.address().port
+  console.log('App listening at http://%s:%s', host, listenPort)
+})

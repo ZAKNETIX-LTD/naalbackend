@@ -1,0 +1,964 @@
+import Sequelize from 'sequelize'
+import db from '../models'
+import { actorEmail } from '../middleware/auth'
+import {
+  displayName,
+  like,
+  listParams,
+  mapBooking,
+  mapPackage,
+  nid,
+  parseJson,
+} from '../utils/helpers'
+
+const Op = Sequelize.Op
+
+async function writeLog(type, severity, message, actor) {
+  await db.Log.create({ id: nid('lg'), type, severity, message, actor })
+}
+
+function ymd(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function addDays(date, days) {
+  const next = new Date(date)
+  next.setDate(next.getDate() + days)
+  return next
+}
+
+async function addRemark(bookingId, kind, message, actor) {
+  await db.Remark.create({
+    id: nid('rm'),
+    bookingId,
+    kind,
+    message,
+    actor: actor || 'desk',
+  })
+}
+
+function queueReason(booking) {
+  const today = ymd(new Date())
+  const soon = ymd(addDays(new Date(), 3))
+  const tickets = booking.ticketNumbers || []
+  if (booking.status === 'failed') return 'failed'
+  if (booking.refundStatus === 'requested') return 'refund'
+  if (booking.status !== 'cancelled' && booking.paymentStatus === 'unpaid') return 'unpaid'
+  if (['confirmed', 'pending'].includes(booking.status) && tickets.length === 0) return 'unticketed'
+  if (booking.holdAndFly && Number(booking.balanceDue) > 0 && booking.departDate && booking.departDate <= soon) {
+    return 'balance'
+  }
+  if (
+    booking.status !== 'cancelled' &&
+    tickets.length === 0 &&
+    booking.departDate &&
+    booking.departDate >= today &&
+    booking.departDate <= soon
+  ) {
+    return 'departing'
+  }
+  return null
+}
+
+async function getSetting(key, fallback) {
+  const item = await db.Setting.findByPk(key)
+  if (!item) return fallback
+  return parseJson(item.value, fallback)
+}
+
+async function putSetting(key, value) {
+  const payload = JSON.stringify(value)
+  const existing = await db.Setting.findByPk(key)
+  if (existing) await existing.update({ value: payload })
+  else await db.Setting.create({ key, value: payload })
+  return value
+}
+
+export async function overview(req, res) {
+  try {
+    const bookings = await db.Booking.findAll()
+    const users = await db.User.count()
+    const leads = await db.Lead.findAll({ order: [['createdAt', 'DESC']], limit: 8 })
+    const confirmed = bookings.filter((item) => item.status === 'confirmed' || item.status === 'ticketed')
+    const failed = bookings.filter((item) => item.status === 'failed')
+    const revenue = confirmed
+      .filter((item) => item.paymentStatus === 'paid')
+      .reduce((sum, item) => sum + Number(item.amount || 0), 0)
+    const unpaid = await db.Lead.count({
+      where: { stage: { [Op.in]: ['started', 'payment', 'unpaid'] } },
+    })
+    const mapped = bookings.map(mapBooking)
+    const queue = { unpaid: 0, unticketed: 0, refund: 0, departing: 0, failed: 0, balance: 0 }
+    mapped.forEach((item) => {
+      const reason = queueReason(item)
+      if (reason && queue[reason] != null) queue[reason] += 1
+    })
+    const queueTotal = Object.keys(queue).reduce((sum, key) => sum + queue[key], 0)
+
+    const days = []
+    for (let i = 6; i >= 0; i -= 1) {
+      const date = new Date()
+      date.setHours(0, 0, 0, 0)
+      date.setDate(date.getDate() - i)
+      const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+      const count = bookings.filter((item) => {
+        const created = new Date(item.createdAt)
+        const createdKey = `${created.getFullYear()}-${String(created.getMonth() + 1).padStart(2, '0')}-${String(created.getDate()).padStart(2, '0')}`
+        return createdKey === key
+      }).length
+      days.push({
+        label: date.toLocaleDateString('en-NG', { weekday: 'short' }),
+        key,
+        count,
+      })
+    }
+
+    const routeMap = {}
+    bookings.forEach((item) => {
+      if (!item.route) return
+      routeMap[item.route] = (routeMap[item.route] || 0) + 1
+    })
+    const routes = Object.entries(routeMap)
+      .map(([route, count]) => ({ route, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6)
+
+    res.json({
+      totals: {
+        bookings: bookings.length,
+        confirmed: confirmed.length,
+        failed: failed.length,
+        revenue,
+        users,
+        unpaid,
+        queue: queueTotal,
+      },
+      queue,
+      activity: days,
+      routes,
+      unpaidLeads: leads.filter((item) => ['started', 'payment', 'unpaid'].includes(item.stage)).slice(0, 6),
+    })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function listBookings(req, res) {
+  try {
+    const { page, pageSize, q, sort, dir, offset } = listParams(req)
+    const where = {}
+    if (req.query.status) where.status = req.query.status
+    if (req.query.paymentStatus) where.paymentStatus = req.query.paymentStatus
+    if (req.query.airline) where.airline = { [Op.like]: `%${req.query.airline}%` }
+    if (req.query.refundStatus) where.refundStatus = req.query.refundStatus
+    if (req.query.holdAndFly === 'true') where.holdAndFly = true
+    if (req.query.from) where.createdAt = { ...(where.createdAt || {}), [Op.gte]: new Date(req.query.from) }
+    if (req.query.to) {
+      const end = new Date(req.query.to)
+      end.setHours(23, 59, 59, 999)
+      where.createdAt = { ...(where.createdAt || {}), [Op.lte]: end }
+    }
+    const search = like(q, ['reference', 'pnr', 'customerName', 'email', 'route', 'airline', 'ticketNumbers'])
+    const result = await db.Booking.findAndCountAll({
+      where: search ? { ...where, ...search } : where,
+      order: [[sort, dir]],
+      limit: pageSize,
+      offset,
+    })
+    res.json({ rows: result.rows.map(mapBooking), total: result.count, page, pageSize })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function getBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  const remarks = await db.Remark.findAll({
+    where: { bookingId: booking.id },
+    order: [['createdAt', 'DESC']],
+  })
+  res.json({ booking: mapBooking(booking), remarks })
+}
+
+export async function lookupBooking(req, res) {
+  try {
+    const reference = String(req.query.reference || '').trim()
+    const firstName = String(req.query.firstName || '').trim().toLowerCase()
+    if (!reference) return res.status(400).json({ msg: 'Reference required' })
+    const booking = await db.Booking.findOne({
+      where: {
+        [Op.or]: [{ reference }, { pnr: reference }],
+      },
+    })
+    if (!booking) return res.status(404).json({ msg: 'No booking matched that reference.' })
+    const mapped = mapBooking(booking)
+    if (firstName) {
+      const inName = String(mapped.customerName || '').toLowerCase().includes(firstName)
+      const inPax = (mapped.passengers || []).some((person) =>
+        String(person.firstName || '').toLowerCase().includes(firstName),
+      )
+      if (!inName && !inPax) return res.status(404).json({ msg: 'No booking matched that name.' })
+    }
+    res.json({ booking: mapped })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function createBooking(req, res) {
+  try {
+    const body = req.body || {}
+    const fareTotal = Number(body.fareTotal || body.amount || 0)
+    const amountPaid = Number(body.amountPaid || 0)
+    const holdAndFly = Boolean(body.holdAndFly)
+    const booking = await db.Booking.create({
+      id: nid('bk'),
+      reference: body.reference,
+      pnr: body.pnr || '',
+      kind: 'flight',
+      status: body.status || 'confirmed',
+      paymentStatus: body.paymentStatus || 'unpaid',
+      customerName: body.customerName,
+      email: body.email,
+      phone: body.phone || '',
+      route: body.route,
+      origin: body.origin || '',
+      destination: body.destination || '',
+      departDate: body.departDate || '',
+      returnDate: body.returnDate || '',
+      cabin: body.cabin || '',
+      amount: Number(body.amount || fareTotal),
+      currency: body.currency || 'NGN',
+      paymentRef: body.paymentRef || '',
+      airline: body.airline || '',
+      orderId: body.orderId || '',
+      ticketNumbers: JSON.stringify(body.ticketNumbers || []),
+      passengers: JSON.stringify(body.passengers || []),
+      notes: body.notes || '',
+      lastSyncedAt: new Date(),
+      holdAndFly,
+      fareTotal,
+      amountPaid,
+      balanceDue: Math.max(0, fareTotal - amountPaid),
+      refundStatus: 'none',
+    })
+    await writeLog('booking', 'info', `Booking ${booking.reference} created.`, body.email || 'site')
+    await addRemark(booking.id, 'system', holdAndFly ? 'Hold & Fly booking created from the website.' : 'Booking created from the website.', body.email || 'site')
+    if (body.email) {
+      await db.Lead.create({
+        id: nid('ld'),
+        stage: 'unpaid',
+        name: body.customerName,
+        email: body.email,
+        phone: body.phone || '',
+        detail: body.route || booking.reference,
+        amount: Number(body.amount || 0),
+      })
+    }
+    res.json({ booking: mapBooking(booking) })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function issueBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  const automatic = Boolean(req.body.automatic)
+  const tickets = (req.body.tickets || []).map((item) => String(item).trim()).filter(Boolean)
+  if (automatic && tickets.length === 0) {
+    await writeLog('booking', 'warn', `Automatic issuance blocked on ${booking.reference}.`, actorEmail(req))
+    return res.status(400).json({
+      msg: 'Automatic issuance is not live on this Amadeus desk. Enter ticket numbers manually.',
+    })
+  }
+  if (tickets.length === 0) return res.status(400).json({ msg: 'Enter at least one ticket number.' })
+  await booking.update({
+    ticketNumbers: JSON.stringify(tickets),
+    status: 'ticketed',
+    lastSyncedAt: new Date(),
+  })
+  const actor = actorEmail(req)
+  await addRemark(booking.id, 'ticket', `Ticketed: ${tickets.join(', ')}`, actor)
+  await writeLog(
+    'booking',
+    'info',
+    `Ticketed ${booking.reference}: ${tickets.join(', ')}${req.body.emailPassenger ? ' · emailed' : ''}.`,
+    actorEmail(req),
+  )
+  res.json({ booking: mapBooking(await booking.reload()) })
+}
+
+export async function cancelBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  await booking.update({ status: 'cancelled', lastSyncedAt: new Date() })
+  const actor = actorEmail(req)
+  await addRemark(booking.id, 'system', req.body.gds ? 'Cancelled on GDS and NAALL records.' : 'Cancelled on NAALL records only.', actor)
+  await writeLog(
+    'booking',
+    'warn',
+    `Cancelled ${booking.reference}${req.body.gds ? ' (GDS + NAALL)' : ' (records only)'}.`,
+    actorEmail(req),
+  )
+  res.json({ booking: mapBooking(await booking.reload()) })
+}
+
+export async function syncBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  await booking.update({ lastSyncedAt: new Date() })
+  await writeLog('booking', 'info', `Synced ${booking.reference}.`, actorEmail(req))
+  res.json({ booking: mapBooking(await booking.reload()) })
+}
+
+export async function resendBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  await writeLog('booking', 'info', `Resent email for ${booking.reference} to ${booking.email}.`, actorEmail(req))
+  res.json({ ok: true, msg: `Email queued to ${booking.email}.` })
+}
+
+export async function updateBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  const body = req.body || {}
+  const patch = {}
+  if (body.pnr != null) patch.pnr = String(body.pnr).trim()
+  if (body.notes != null) patch.notes = String(body.notes)
+  if (body.orderId != null) patch.orderId = String(body.orderId).trim()
+  if (body.airline != null) patch.airline = String(body.airline).trim()
+  await booking.update(patch)
+  const actor = actorEmail(req)
+  if (patch.pnr) await addRemark(booking.id, 'remark', `PNR set to ${patch.pnr}.`, actor)
+  await writeLog('booking', 'info', `Updated locator/notes on ${booking.reference}.`, actor)
+  res.json({ booking: mapBooking(await booking.reload()) })
+}
+
+export async function payBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  const amount = Number(req.body.amount || 0)
+  if (amount <= 0) return res.status(400).json({ msg: 'Enter a payment amount.' })
+  const method = String(req.body.method || 'bank')
+  const reference = String(req.body.reference || '').trim()
+  const fareTotal = Number(booking.fareTotal || booking.amount || 0)
+  const amountPaid = Number(booking.amountPaid || 0) + amount
+  const balanceDue = Math.max(0, fareTotal - amountPaid)
+  await booking.update({
+    amountPaid,
+    balanceDue,
+    paymentStatus: balanceDue === 0 ? 'paid' : 'unpaid',
+    paymentRef: reference || booking.paymentRef,
+    paidAt: balanceDue === 0 ? new Date() : booking.paidAt,
+    lastSyncedAt: new Date(),
+  })
+  await db.Payment.create({
+    id: nid('py'),
+    reference: reference || booking.reference,
+    status: 'success',
+    amount,
+    email: booking.email,
+    bookingId: booking.id,
+  })
+  const actor = actorEmail(req)
+  await addRemark(booking.id, 'payment', `Received ${amount} via ${method}${reference ? ` (${reference})` : ''}.`, actor)
+  await writeLog('payment', 'info', `Payment on ${booking.reference}: ${amount} ${method}.`, actor)
+  res.json({ booking: mapBooking(await booking.reload()) })
+}
+
+export async function refundBooking(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  const action = String(req.body.action || 'request')
+  const map = { request: 'requested', refund: 'refunded', void: 'voided' }
+  const refundStatus = map[action]
+  if (!refundStatus) return res.status(400).json({ msg: 'Use request, refund, or void.' })
+  await booking.update({
+    refundStatus,
+    status: action === 'request' ? booking.status : 'cancelled',
+    lastSyncedAt: new Date(),
+  })
+  const actor = actorEmail(req)
+  await addRemark(booking.id, 'refund', `Refund ${refundStatus}. ${req.body.note || ''}`.trim(), actor)
+  await writeLog('booking', 'warn', `${booking.reference} refund ${refundStatus}.`, actor)
+  res.json({ booking: mapBooking(await booking.reload()) })
+}
+
+export async function addBookingRemark(req, res) {
+  const booking = await db.Booking.findByPk(req.params.id)
+  if (!booking) return res.status(404).json({ msg: 'Booking not found' })
+  const message = String(req.body.message || '').trim()
+  if (!message) return res.status(400).json({ msg: 'Enter a remark.' })
+  const actor = actorEmail(req)
+  await addRemark(booking.id, 'remark', message, actor)
+  const remarks = await db.Remark.findAll({
+    where: { bookingId: booking.id },
+    order: [['createdAt', 'DESC']],
+  })
+  res.json({ remarks })
+}
+
+export async function workQueue(req, res) {
+  try {
+    const reason = String(req.query.reason || '')
+    const rows = (await db.Booking.findAll({ order: [['createdAt', 'DESC']] })).map(mapBooking)
+    const queued = rows
+      .map((item) => {
+        const itemReason = queueReason(item)
+        if (!itemReason) return null
+        return Object.assign({}, item, { reason: itemReason })
+      })
+      .filter(Boolean)
+    const counts = { unpaid: 0, unticketed: 0, refund: 0, departing: 0, failed: 0, balance: 0 }
+    queued.forEach((item) => {
+      if (counts[item.reason] != null) counts[item.reason] += 1
+    })
+    const filtered = reason ? queued.filter((item) => item.reason === reason) : queued
+    res.json({ rows: filtered, total: filtered.length, counts })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function departures(req, res) {
+  try {
+    const start = req.query.from || ymd(new Date())
+    const end = req.query.to || ymd(addDays(new Date(), 7))
+    const { page, pageSize, q, offset } = listParams(req, 'departDate')
+    const where = {
+      departDate: { [Op.gte]: start, [Op.lte]: end },
+      status: { [Op.ne]: 'cancelled' },
+    }
+    const search = like(q, ['reference', 'pnr', 'customerName', 'email', 'route', 'airline'])
+    const result = await db.Booking.findAndCountAll({
+      where: search ? { ...where, ...search } : where,
+      order: [['departDate', 'ASC']],
+      limit: pageSize,
+      offset,
+    })
+    res.json({
+      rows: result.rows.map(mapBooking),
+      total: result.count,
+      page,
+      pageSize,
+      from: start,
+      to: end,
+    })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function listRefunds(req, res) {
+  try {
+    const { page, pageSize, q, sort, dir, offset } = listParams(req)
+    const where = {
+      refundStatus: req.query.status ? req.query.status : { [Op.ne]: 'none' },
+    }
+    const search = like(q, ['reference', 'pnr', 'customerName', 'email', 'route'])
+    const result = await db.Booking.findAndCountAll({
+      where: search ? { ...where, ...search } : where,
+      order: [[sort, dir]],
+      limit: pageSize,
+      offset,
+    })
+    res.json({ rows: result.rows.map(mapBooking), total: result.count, page, pageSize })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function salesReport(req, res) {
+  try {
+    const start = req.query.from ? new Date(req.query.from) : addDays(new Date(), -30)
+    start.setHours(0, 0, 0, 0)
+    const end = req.query.to ? new Date(req.query.to) : new Date()
+    end.setHours(23, 59, 59, 999)
+    const bookings = (await db.Booking.findAll({
+      where: { createdAt: { [Op.gte]: start, [Op.lte]: end } },
+    })).map(mapBooking)
+    const paid = bookings.filter((item) => item.paymentStatus === 'paid')
+    const ticketed = bookings.filter((item) => item.status === 'ticketed')
+    const cancelled = bookings.filter((item) => item.status === 'cancelled')
+    const revenue = paid.reduce((sum, item) => sum + Number(item.amountPaid || item.amount || 0), 0)
+    const unpaidAmount = bookings
+      .filter((item) => item.status !== 'cancelled')
+      .reduce((sum, item) => sum + Number(item.balanceDue || 0), 0)
+
+    const byDayMap = {}
+    const byRoute = {}
+    const byAirline = {}
+    const byStatus = {}
+    bookings.forEach((item) => {
+      const day = ymd(new Date(item.createdAt))
+      byDayMap[day] = (byDayMap[day] || 0) + 1
+      if (item.route) byRoute[item.route] = (byRoute[item.route] || 0) + 1
+      const airline = item.airline || 'Unknown'
+      byAirline[airline] = (byAirline[airline] || 0) + 1
+      byStatus[item.status] = (byStatus[item.status] || 0) + 1
+    })
+
+    res.json({
+      from: ymd(start),
+      to: ymd(end),
+      totals: {
+        bookings: bookings.length,
+        ticketed: ticketed.length,
+        cancelled: cancelled.length,
+        paid: paid.length,
+        revenue,
+        unpaidAmount,
+        averageFare: bookings.length ? Math.round(revenue / Math.max(paid.length, 1)) : 0,
+      },
+      byDay: Object.keys(byDayMap)
+        .sort()
+        .map((key) => ({ label: key, count: byDayMap[key] })),
+      routes: Object.entries(byRoute)
+        .map(([route, count]) => ({ route, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 8),
+      airlines: Object.entries(byAirline)
+        .map(([key, count]) => ({ key, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 8),
+      statuses: Object.entries(byStatus).map(([key, count]) => ({ key, count })),
+    })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function listUsers(req, res) {
+  try {
+    const { page, pageSize, q, sort, dir, offset } = listParams(req, 'createdAt')
+    const where = {}
+    if (req.query.role) where.role = req.query.role
+    if (req.query.joined) where.createdAt = { [Op.gte]: new Date(req.query.joined) }
+    const search = like(q, ['firstname', 'lastname', 'email', 'username'])
+    const result = await db.User.findAndCountAll({
+      where: search ? { ...where, ...search } : where,
+      order: [[sort === 'name' ? 'firstname' : sort, dir]],
+      limit: pageSize,
+      offset,
+      attributes: { exclude: ['password'] },
+    })
+    const emails = result.rows.map((item) => item.email)
+    const bookings = emails.length
+      ? await db.Booking.findAll({ where: { email: { [Op.in]: emails } }, attributes: ['email'] })
+      : []
+    const counts = bookings.reduce((acc, item) => {
+      acc[item.email] = (acc[item.email] || 0) + 1
+      return acc
+    }, {})
+    res.json({
+      rows: result.rows.map((item) => ({
+        id: String(item.id),
+        name: displayName(item),
+        email: item.email,
+        role: item.role,
+        phone: item.phone || '',
+        joinedAt: item.createdAt,
+        bookingCount: counts[item.email] || 0,
+      })),
+      total: result.count,
+      page,
+      pageSize,
+    })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function getUser(req, res) {
+  const user = await db.User.findByPk(req.params.id, { attributes: { exclude: ['password'] } })
+  if (!user) return res.status(404).json({ msg: 'User not found' })
+  const bookings = await db.Booking.findAll({
+    where: { email: user.email },
+    order: [['createdAt', 'DESC']],
+  })
+  res.json({
+    user: {
+      id: String(user.id),
+      name: displayName(user),
+      email: user.email,
+      role: user.role,
+      phone: user.phone || '',
+      joinedAt: user.createdAt,
+    },
+    bookings: bookings.map(mapBooking),
+  })
+}
+
+export async function listVisitors(req, res) {
+  try {
+    const { page, pageSize, q, sort, dir, offset } = listParams(req, 'at')
+    const where = {}
+    if (req.query.channel) where.channel = req.query.channel
+    if (req.query.sector) where.sector = req.query.sector
+    if (req.query.identity === 'guest') where.identity = 'guest'
+    if (req.query.identity === 'contact') where.identity = { [Op.ne]: 'guest' }
+    if (req.query.period === 'day') where.at = { [Op.gte]: new Date(Date.now() - 86400000) }
+    if (req.query.period === 'week') where.at = { [Op.gte]: new Date(Date.now() - 7 * 86400000) }
+    if (req.query.period === 'month') where.at = { [Op.gte]: new Date(Date.now() - 30 * 86400000) }
+    const search = like(q, ['page', 'name', 'email', 'country'])
+    const result = await db.Visitor.findAndCountAll({
+      where: search ? { ...where, ...search } : where,
+      order: [[sort === 'createdAt' ? 'at' : sort, dir]],
+      limit: pageSize,
+      offset,
+    })
+    const all = await db.Visitor.findAll({ where: search ? { ...where, ...search } : where, attributes: ['channel', 'sector', 'identity', 'email', 'id'] })
+    const sectors = {}
+    const channels = { web: 0, ios: 0, android: 0 }
+    all.forEach((item) => {
+      sectors[item.sector] = (sectors[item.sector] || 0) + 1
+      channels[item.channel] = (channels[item.channel] || 0) + 1
+    })
+    res.json({
+      rows: result.rows,
+      total: result.count,
+      page,
+      pageSize,
+      summary: {
+        visits: all.length,
+        web: channels.web || 0,
+        mobile: (channels.ios || 0) + (channels.android || 0),
+        withInfo: all.filter((item) => item.identity !== 'guest').length,
+        unique: new Set(all.map((item) => item.email || item.id)).size,
+        sectors: Object.entries(sectors).map(([key, count]) => ({ key, count })),
+        channels: Object.entries(channels).map(([key, count]) => ({ key, count })),
+      },
+    })
+  } catch (err) {
+    res.status(500).json({ msg: err.message })
+  }
+}
+
+export async function createVisitor(req, res) {
+  const body = req.body || {}
+  const visitor = await db.Visitor.create({
+    id: nid('v'),
+    at: new Date(),
+    channel: body.channel || 'web',
+    sector: body.sector || 'site',
+    page: body.page || '/',
+    identity: body.identity || 'guest',
+    name: body.name || '',
+    email: body.email || '',
+    country: body.country || '',
+  })
+  res.json({ visitor })
+}
+
+export async function listLeads(req, res) {
+  const { page, pageSize, q, sort, dir, offset } = listParams(req)
+  const where = {}
+  if (req.query.stage) where.stage = req.query.stage
+  const search = like(q, ['name', 'email', 'phone', 'detail'])
+  const result = await db.Lead.findAndCountAll({
+    where: search ? { ...where, ...search } : where,
+    order: [[sort, dir]],
+    limit: pageSize,
+    offset,
+  })
+  res.json({ rows: result.rows, total: result.count, page, pageSize })
+}
+
+export async function updateLead(req, res) {
+  const lead = await db.Lead.findByPk(req.params.id)
+  if (!lead) return res.status(404).json({ msg: 'Lead not found' })
+  await lead.update({ stage: req.body.stage || lead.stage })
+  await writeLog('admin', 'info', `Lead ${lead.email} marked ${req.body.stage}.`, actorEmail(req))
+  res.json({ lead: await lead.reload() })
+}
+
+export async function createLead(req, res) {
+  const body = req.body || {}
+  const lead = await db.Lead.create({
+    id: nid('ld'),
+    stage: body.stage || 'started',
+    name: body.name || 'Guest',
+    email: body.email || '',
+    phone: body.phone || '',
+    detail: body.detail || '',
+    amount: Number(body.amount || 0),
+  })
+  res.json({ lead })
+}
+
+export async function listPayments(req, res) {
+  const { page, pageSize, q, sort, dir, offset } = listParams(req)
+  const where = {}
+  if (req.query.status) where.status = req.query.status
+  if (req.query.from) where.createdAt = { ...(where.createdAt || {}), [Op.gte]: new Date(req.query.from) }
+  if (req.query.to) {
+    const end = new Date(req.query.to)
+    end.setHours(23, 59, 59, 999)
+    where.createdAt = { ...(where.createdAt || {}), [Op.lte]: end }
+  }
+  const search = like(q, ['reference', 'email'])
+  const result = await db.Payment.findAndCountAll({
+    where: search ? { ...where, ...search } : where,
+    order: [[sort, dir]],
+    limit: pageSize,
+    offset,
+  })
+  const all = await db.Payment.findAll({ where: search ? { ...where, ...search } : where })
+  const successful = all.filter((item) => item.status === 'success')
+  res.json({
+    rows: result.rows,
+    total: result.count,
+    page,
+    pageSize,
+    summary: {
+      volume: successful.reduce((sum, item) => sum + Number(item.amount || 0), 0),
+      success: successful.length,
+      abandoned: all.filter((item) => item.status === 'abandoned').length,
+      failed: all.filter((item) => item.status === 'failed').length,
+    },
+  })
+}
+
+export async function listLogs(req, res) {
+  const { page, pageSize, q, sort, dir, offset } = listParams(req)
+  const where = {}
+  if (req.query.type) where.type = req.query.type
+  if (req.query.severity) where.severity = req.query.severity
+  const search = like(q, ['message', 'actor'])
+  const result = await db.Log.findAndCountAll({
+    where: search ? { ...where, ...search } : where,
+    order: [[sort, dir]],
+    limit: pageSize,
+    offset,
+  })
+  res.json({
+    rows: result.rows.map((item) => {
+      const json = item.toJSON()
+      return { ...json, at: json.createdAt }
+    }),
+    total: result.count,
+    page,
+    pageSize,
+  })
+}
+
+export async function publicPackages(req, res) {
+  const rows = await db.Package.findAll({ where: { active: true }, order: [['createdAt', 'DESC']] })
+  res.json({ packages: rows.map(mapPackage) })
+}
+
+export async function listPackages(req, res) {
+  const { page, pageSize, q, sort, dir, offset } = listParams(req)
+  const where = {}
+  if (req.query.active === 'true') where.active = true
+  if (req.query.active === 'false') where.active = false
+  if (req.query.tier) where.tier = req.query.tier
+  const search = like(q, ['title', 'location', 'description'])
+  const result = await db.Package.findAndCountAll({
+    where: search ? { ...where, ...search } : where,
+    order: [[sort, dir]],
+    limit: pageSize,
+    offset,
+  })
+  res.json({ rows: result.rows.map(mapPackage), total: result.count, page, pageSize })
+}
+
+export async function savePackage(req, res) {
+  const body = req.body || {}
+  const nights = Number(body.nights || 10)
+  const payload = {
+    title: body.title,
+    location: body.location,
+    tier: body.tier || 'economy',
+    price: Number(body.price || 0),
+    duration: body.duration || `${nights} nights`,
+    nights,
+    flightsIncluded: body.flightsIncluded !== false,
+    includes: JSON.stringify(body.includes || []),
+    hotelInfo: body.hotelInfo || '',
+    description: body.description || '',
+    image: body.image || '',
+    active: body.active !== false,
+    recommended: Boolean(body.recommended),
+    origins: JSON.stringify(body.origins || ['LOS', 'ABV', 'KAN', 'PHC']),
+    makkahNights: Number(body.makkahNights || 0),
+    madinahNights: Number(body.madinahNights || 0),
+    stars: body.tier === 'premium' ? 5 : body.tier === 'luxury' ? 4 : 3,
+  }
+  let pack
+  if (body.id) {
+    pack = await db.Package.findByPk(body.id)
+    if (!pack) return res.status(404).json({ msg: 'Package not found' })
+    await pack.update(payload)
+  } else {
+    pack = await db.Package.create({ id: nid('pkg'), ...payload })
+  }
+  res.json({ package: mapPackage(pack) })
+}
+
+export async function deletePackage(req, res) {
+  const pack = await db.Package.findByPk(req.params.id)
+  if (!pack) return res.status(404).json({ msg: 'Package not found' })
+  await pack.destroy()
+  res.json({ ok: true })
+}
+
+export async function listEnquiries(req, res) {
+  const { page, pageSize, q, sort, dir, offset } = listParams(req)
+  const where = {}
+  if (req.query.status) where.status = req.query.status
+  const search = like(q, ['name', 'email', 'phone', 'packageName', 'message'])
+  const result = await db.Enquiry.findAndCountAll({
+    where: search ? { ...where, ...search } : where,
+    order: [[sort, dir]],
+    limit: pageSize,
+    offset,
+  })
+  res.json({ rows: result.rows, total: result.count, page, pageSize })
+}
+
+export async function createEnquiry(req, res) {
+  const body = req.body || {}
+  const enquiry = await db.Enquiry.create({
+    id: nid('eq'),
+    name: body.name,
+    email: body.email,
+    phone: body.phone || '',
+    travellers: Number(body.travellers || 1),
+    packageId: body.packageId || '',
+    packageName: body.packageName || '',
+    message: body.message || '',
+    visaUploaded: Boolean(body.visaUploaded),
+    status: 'pending',
+  })
+  await writeLog('admin', 'info', `Umrah enquiry from ${body.email}.`, body.email)
+  res.json({ enquiry })
+}
+
+export async function updateEnquiry(req, res) {
+  const enquiry = await db.Enquiry.findByPk(req.params.id)
+  if (!enquiry) return res.status(404).json({ msg: 'Enquiry not found' })
+  await enquiry.update({ status: req.body.status || enquiry.status })
+  await writeLog('admin', 'info', `Enquiry ${enquiry.id} marked ${enquiry.status}.`, actorEmail(req))
+  res.json({ enquiry: await enquiry.reload() })
+}
+
+export async function publicPromo(req, res) {
+  const popup = await getSetting('popup', {
+    enabled: false,
+    title: '',
+    message: '',
+    code: '',
+    buttonText: 'Continue',
+    buttonLink: '/',
+    dismissHours: 24,
+    maxPerDay: 2,
+    delaySeconds: 4,
+  })
+  const banners = await db.Banner.findAll({ where: { visible: true }, order: [['order', 'ASC']] })
+  res.json({ popup, banners })
+}
+
+export async function getPopup(req, res) {
+  const popup = await getSetting('popup', {
+    enabled: false,
+    title: '',
+    message: '',
+    code: '',
+    buttonText: 'Continue',
+    buttonLink: '/',
+    dismissHours: 24,
+    maxPerDay: 2,
+    delaySeconds: 4,
+  })
+  res.json({ popup })
+}
+
+export async function savePopup(req, res) {
+  const popup = await putSetting('popup', req.body)
+  res.json({ popup })
+}
+
+export async function listBanners(req, res) {
+  const banners = await db.Banner.findAll({ order: [['order', 'ASC']] })
+  res.json({ banners })
+}
+
+export async function saveBanner(req, res) {
+  const body = req.body || {}
+  const payload = {
+    title: body.title,
+    image: body.image,
+    link: body.link || '/',
+    visible: body.visible !== false,
+    order: Number(body.order || 1),
+  }
+  let banner
+  if (body.id) {
+    banner = await db.Banner.findByPk(body.id)
+    if (!banner) return res.status(404).json({ msg: 'Banner not found' })
+    await banner.update(payload)
+  } else {
+    banner = await db.Banner.create({ id: nid('bn'), ...payload })
+  }
+  res.json({ banner })
+}
+
+export async function deleteBanner(req, res) {
+  const banner = await db.Banner.findByPk(req.params.id)
+  if (!banner) return res.status(404).json({ msg: 'Banner not found' })
+  await banner.destroy()
+  res.json({ ok: true })
+}
+
+export async function listPushes(req, res) {
+  const { page, pageSize, offset } = listParams(req)
+  const result = await db.Push.findAndCountAll({ order: [['createdAt', 'DESC']], limit: pageSize, offset })
+  const users = await db.User.count()
+  res.json({
+    rows: result.rows.map((item) => {
+      const json = item.toJSON()
+      return { ...json, at: json.createdAt }
+    }),
+    total: result.count,
+    page,
+    pageSize,
+    devices: { reachable: users, promo: users },
+  })
+}
+
+export async function sendPush(req, res) {
+  const body = req.body || {}
+  if (!body.title || !body.message) return res.status(400).json({ msg: 'Title and message are required' })
+  const users = await db.User.count()
+  let matched = users
+  if (body.audience === 'user') {
+    matched = body.userEmail ? await db.User.count({ where: { email: body.userEmail } }) : 0
+  }
+  const push = await db.Push.create({
+    id: nid('ps'),
+    title: body.title,
+    message: body.message,
+    screen: body.screen || '',
+    audience: body.audience || 'all',
+    userEmail: body.userEmail || '',
+    matched,
+  })
+  await writeLog('admin', 'info', `Push “${body.title}” sent to ${matched} devices.`, actorEmail(req))
+  res.json({ push })
+}
+
+export async function getCommission(req, res) {
+  const commission = await getSetting('commission', { enabled: false, flightsPercent: 0 })
+  res.json({ commission })
+}
+
+export async function saveCommission(req, res) {
+  const commission = await putSetting('commission', {
+    enabled: Boolean(req.body.enabled),
+    flightsPercent: Number(req.body.flightsPercent || 0),
+  })
+  res.json({ commission })
+}

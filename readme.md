@@ -1,37 +1,39 @@
-# Node Express Boilerplate
+# NAALL Backend (naal-backend)
 
-## This is a basic boilerplate for backend development with node and express
+API server for [NAALL Travels & Tours](https://github.com/abdulsalam8/naaltravel). Started from [node-express-boilerplate](https://github.com/emaitee/node-express-boilerplate).
 
-### It comes setup with the following features
+## Included
 
 - Authentication (passport & JWT)
 - Validation
-- Password Encryption (bcryptjs)
-- Authorization and Access level control
-- Database configuration with Sequelize ORM
-- CORS (Bonus)
+- Password encryption (bcryptjs)
+- Authorization and access levels
+- Sequelize ORM
+- CORS
 
-### To get started,
+## Get started
 
-- clone this repository
-- `cd node-express-boilerplate`
-- run `yarn install`
-- configure your database by creating a .env file in your project root directory with contents similar to
-  ```
-  DB_HOST=localhost
-  DB_NAME=test
-  DB_USERNAME=root
-  DB_PASSWORD=
-  DB_DIALECT=mysql
-  ```
-  make sure to replace the values with yours
-- be sure to have `nodemon` installed
-- yarn run dev
-- if you don't have `nodemon` installed, change your `dev` script in package.json to `node --exec babel-node src/index.js`
+```bash
+cd naal-backend
+yarn install
+cp .env.example .env
+```
 
-### To deploy to production,
+Fill in your MySQL credentials in `.env`.
 
-- run `yarn run build` to generate the build folder
-- upload the build server to your server
+```bash
+yarn run dev
+```
 
-## Contributions are welcomed
+Default port is `34567`. Without nodemon, run:
+
+```bash
+npx babel-node src/index.js
+```
+
+## Production
+
+```bash
+yarn run build
+yarn start
+```
