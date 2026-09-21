@@ -51,7 +51,10 @@ export function publicUser(user) {
   return {
     id: String(user.id),
     name: displayName(user),
+    firstName: user.firstname || '',
+    lastName: user.lastname || '',
     email: user.email,
+    phone: user.phone || '',
     role: user.role === 'admin' ? 'admin' : 'user',
   }
 }

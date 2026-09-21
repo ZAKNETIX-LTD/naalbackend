@@ -6,7 +6,9 @@ const User = db.User
 const Log = db.Log
 
 function splitName(name) {
-  const parts = String(name || '').trim().split(/\s+/)
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
   return { firstname: parts[0] || 'Guest', lastname: parts.slice(1).join(' ') || 'User' }
 }
 
@@ -15,8 +17,14 @@ function readCredentials(req) {
     .trim()
     .toLowerCase()
   const password = String(req.body.password || '')
-  const name = String(req.body.name || '').trim()
-  return { email, password, name }
+  const confirmPassword = String(req.body.confirmPassword || req.body.passwordConfirm || '')
+  const firstName = String(req.body.firstName || req.body.firstname || '').trim()
+  const lastName = String(req.body.lastName || req.body.lastname || '').trim()
+  const phone = String(req.body.phone || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+  const name = String(req.body.name || '').trim() || [firstName, lastName].filter(Boolean).join(' ')
+  return { email, password, confirmPassword, firstName, lastName, phone, name }
 }
 
 async function issueSession(user) {
@@ -52,25 +60,46 @@ export async function login(req, res) {
 
 export async function register(req, res) {
   try {
-    const { email, password, name } = readCredentials(req)
-    if (!name) return res.status(400).json({ msg: 'Full name is required' })
+    const { email, password, confirmPassword, firstName, lastName, phone, name } = readCredentials(req)
+
+    let firstname = firstName
+    let lastname = lastName
+    if (!firstname && !lastname) {
+      const split = splitName(name)
+      firstname = split.firstname
+      lastname = split.lastname
+      if (!name) return res.status(400).json({ msg: 'First name and last name are required' })
+    } else {
+      if (!firstname) return res.status(400).json({ msg: 'First name is required' })
+      if (!lastname) return res.status(400).json({ msg: 'Last name is required' })
+    }
+
     if (!email || !password) {
       return res.status(400).json({ msg: 'Email and password are required' })
     }
-    if (password.length < 6) {
-      return res.status(400).json({ msg: 'Password must be at least 6 characters' })
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ msg: 'Enter a valid email address' })
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ msg: 'Password must be at least 8 characters' })
+    }
+    if (confirmPassword && confirmPassword !== password) {
+      return res.status(400).json({ msg: 'Passwords do not match' })
+    }
+    if (phone && phone.replace(/\D/g, '').length < 10) {
+      return res.status(400).json({ msg: 'Enter a valid phone number' })
     }
 
     const existing = await User.findOne({ where: { email } })
     if (existing) return res.status(400).json({ msg: 'An account already exists for that email. Sign in instead.' })
 
-    const { firstname, lastname } = splitName(name)
     const hash = await bcrypt.hash(password, 10)
     const user = await User.create({
       firstname,
       lastname,
       username: email.split('@')[0],
       email,
+      phone: phone || null,
       password: hash,
       role: 'user',
     })
