@@ -22,6 +22,7 @@ export default (sequelize, DataTypes) =>
     orderId: { type: DataTypes.STRING, defaultValue: '' },
     ticketNumbers: { type: DataTypes.TEXT, defaultValue: '[]' },
     passengers: { type: DataTypes.TEXT, defaultValue: '[]' },
+    itinerary: { type: DataTypes.TEXT, defaultValue: '[]' },
     notes: { type: DataTypes.TEXT, defaultValue: '' },
     lastSyncedAt: DataTypes.DATE,
     holdAndFly: { type: DataTypes.BOOLEAN, defaultValue: false },

@@ -67,6 +67,7 @@ export function mapBooking(row) {
     ...json,
     ticketNumbers: parseJson(json.ticketNumbers, []),
     passengers: parseJson(json.passengers, []),
+    itinerary: parseJson(json.itinerary, []),
     holdAndFly: Boolean(json.holdAndFly),
     fareTotal,
     amountPaid,

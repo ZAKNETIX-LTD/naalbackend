@@ -114,3 +114,81 @@ export async function me(req, res) {
   if (!user) return res.status(401).json({ msg: 'Session expired' })
   return res.json({ user: publicUser(user) })
 }
+
+/**
+ * Play Store / web account deletion.
+ * - With password: deletes the user immediately (non-admin).
+ * - requestOnly: queues a desk enquiry for verified follow-up within 30 days.
+ */
+export async function deleteAccount(req, res) {
+  try {
+    const email = String(req.body.email || '')
+      .trim()
+      .toLowerCase()
+    const password = String(req.body.password || '')
+    const reason = String(req.body.reason || '').trim()
+    const requestOnly = Boolean(req.body.requestOnly)
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ msg: 'Enter a valid account email' })
+    }
+
+    const user = await User.findOne({ where: { email } })
+
+    if (requestOnly) {
+      await db.Enquiry.create({
+        id: nid('enq'),
+        name: user ? displayName(user) : email,
+        email,
+        phone: (user && user.phone) || '',
+        travellers: 1,
+        packageId: '',
+        packageName: 'Account deletion',
+        message: reason
+          ? `Account deletion request.\n\n${reason}`
+          : 'Account deletion request from Play Store / website form.',
+        visaUploaded: false,
+        status: 'pending',
+      })
+      await Log.create({
+        id: nid('lg'),
+        type: 'admin',
+        severity: 'info',
+        message: `Account deletion requested for ${email}.`,
+        actor: email,
+      })
+      return res.json({
+        ok: true,
+        mode: 'request',
+        msg: 'Deletion request received. We will complete it within 30 days.',
+      })
+    }
+
+    if (!password) return res.status(400).json({ msg: 'Password is required to delete now' })
+    if (!user) return res.status(404).json({ msg: 'No account for that email.' })
+    if (user.role === 'admin') {
+      return res.status(403).json({ msg: 'Admin accounts cannot be deleted from this form.' })
+    }
+
+    const ok = await bcrypt.compare(password, user.password)
+    if (!ok) return res.status(400).json({ msg: 'Password is not correct' })
+
+    const userId = user.id
+    await user.destroy()
+    await Log.create({
+      id: nid('lg'),
+      type: 'admin',
+      severity: 'info',
+      message: `Account ${email} (id ${userId}) deleted via web form.${reason ? ` Reason: ${reason}` : ''}`,
+      actor: email,
+    })
+
+    return res.json({
+      ok: true,
+      mode: 'deleted',
+      msg: 'Your account has been deleted.',
+    })
+  } catch (err) {
+    return res.status(500).json({ msg: err.message || 'Could not delete account' })
+  }
+}

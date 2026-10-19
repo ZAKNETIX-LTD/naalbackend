@@ -1,3 +1,5 @@
+require('dotenv').config()
+
 import express from 'express'
 import passport from 'passport'
 import bodyParser from 'body-parser'
@@ -30,8 +32,7 @@ models.sequelize.sync({ alter: true }).then(() => {
     .catch((err) => console.error('Seed failed', err))
 })
 
-const server = app.listen(port, () => {
-  const host = server.address().address
+const server = app.listen(port, '0.0.0.0', () => {
   const listenPort = server.address().port
-  console.log('App listening at http://%s:%s', host, listenPort)
+  console.log('App listening at http://0.0.0.0:%s (LAN reachable)', listenPort)
 })

@@ -1,6 +1,14 @@
 import Sequelize from 'sequelize'
 import db from '../models'
 import { actorEmail } from '../middleware/auth'
+import { isEmailConfigured, sendReservationEmail } from '../services/emailService'
+import {
+  initializePaystackTransaction,
+  paystackConfigured,
+  paystackMode,
+  paystackPublicKey,
+  verifyPaystackTransaction,
+} from '../services/paystackService'
 import {
   displayName,
   like,
@@ -212,13 +220,14 @@ export async function createBooking(req, res) {
     const fareTotal = Number(body.fareTotal || body.amount || 0)
     const amountPaid = Number(body.amountPaid || 0)
     const holdAndFly = Boolean(body.holdAndFly)
+    // Public create = desk booking only. Never accept airline PNR / order / ticket numbers from the site.
     const booking = await db.Booking.create({
       id: nid('bk'),
       reference: body.reference,
-      pnr: body.pnr || '',
+      pnr: '',
       kind: 'flight',
-      status: body.status || 'confirmed',
-      paymentStatus: body.paymentStatus || 'unpaid',
+      status: 'confirmed',
+      paymentStatus: body.paymentStatus === 'paid' ? 'paid' : 'unpaid',
       customerName: body.customerName,
       email: body.email,
       phone: body.phone || '',
@@ -232,10 +241,11 @@ export async function createBooking(req, res) {
       currency: body.currency || 'NGN',
       paymentRef: body.paymentRef || '',
       airline: body.airline || '',
-      orderId: body.orderId || '',
-      ticketNumbers: JSON.stringify(body.ticketNumbers || []),
+      orderId: '',
+      ticketNumbers: JSON.stringify([]),
       passengers: JSON.stringify(body.passengers || []),
-      notes: body.notes || '',
+      itinerary: JSON.stringify(body.itinerary || []),
+      notes: body.notes || 'Desk booking only — airline tickets are not issued at checkout.',
       lastSyncedAt: new Date(),
       holdAndFly,
       fareTotal,
@@ -243,8 +253,15 @@ export async function createBooking(req, res) {
       balanceDue: Math.max(0, fareTotal - amountPaid),
       refundStatus: 'none',
     })
-    await writeLog('booking', 'info', `Booking ${booking.reference} created.`, body.email || 'site')
-    await addRemark(booking.id, 'system', holdAndFly ? 'Hold & Fly booking created from the website.' : 'Booking created from the website.', body.email || 'site')
+    await writeLog('booking', 'info', `Desk booking ${booking.reference} created (no ticket issued).`, body.email || 'site')
+    await addRemark(
+      booking.id,
+      'system',
+      holdAndFly
+        ? 'Hold & Fly desk booking created. Not an airline ticket.'
+        : 'Desk booking created from the website. Not an airline ticket.',
+      body.email || 'site',
+    )
     if (body.email) {
       await db.Lead.create({
         id: nid('ld'),
@@ -256,7 +273,29 @@ export async function createBooking(req, res) {
         amount: Number(body.amount || 0),
       })
     }
-    res.json({ booking: mapBooking(booking) })
+
+    const mapped = mapBooking(booking)
+    res.json({
+      booking: mapped,
+      emailSent: Boolean(body.email && isEmailConfigured()),
+      emailQueued: Boolean(body.email && isEmailConfigured()),
+    })
+
+    if (body.email && isEmailConfigured()) {
+      sendReservationEmail(mapped)
+        .then(function () {
+          return writeLog('booking', 'info', 'Reservation email sent for ' + booking.reference + '.', body.email)
+        })
+        .catch(function (err) {
+          console.error('[email] createBooking failed:', err && err.message)
+          return writeLog(
+            'booking',
+            'warn',
+            'Reservation email failed for ' + booking.reference + ': ' + (err && err.message),
+            body.email,
+          )
+        })
+    }
   } catch (err) {
     res.status(500).json({ msg: err.message })
   }
@@ -316,8 +355,190 @@ export async function syncBooking(req, res) {
 export async function resendBooking(req, res) {
   const booking = await db.Booking.findByPk(req.params.id)
   if (!booking) return res.status(404).json({ msg: 'Booking not found' })
-  await writeLog('booking', 'info', `Resent email for ${booking.reference} to ${booking.email}.`, actorEmail(req))
-  res.json({ ok: true, msg: `Email queued to ${booking.email}.` })
+  try {
+    const mapped = mapBooking(booking)
+    await sendReservationEmail(mapped)
+    await writeLog('booking', 'info', `Resent reservation email for ${booking.reference} to ${booking.email}.`, actorEmail(req))
+    res.json({ ok: true, msg: `Reservation email sent to ${booking.email}.` })
+  } catch (err) {
+    await writeLog('booking', 'warn', `Email failed for ${booking.reference}: ${err.message}`, actorEmail(req))
+    res.status(500).json({ msg: err.message || 'Could not send email' })
+  }
+}
+
+/** Public: Paystack public key + whether SMTP is ready (for UI). */
+export async function paymentConfig(req, res) {
+  res.json({
+    paystackEnabled: paystackConfigured() && Boolean(paystackPublicKey()),
+    publicKey: paystackPublicKey() || null,
+    mode: paystackMode(),
+    currency: 'NGN',
+    emailEnabled: isEmailConfigured(),
+  })
+}
+
+/** Public: start hosted Paystack checkout (mobile / redirect). */
+export async function initializePayment(req, res) {
+  try {
+    const body = req.body || {}
+    const result = await initializePaystackTransaction({
+      email: body.email,
+      amount: Number(body.amount || 0),
+      currency: body.currency || 'NGN',
+      reference: body.reference,
+      callbackUrl: body.callbackUrl,
+      metadata: body.metadata,
+    })
+    res.json(result)
+  } catch (err) {
+    res.status(400).json({ msg: err.message || 'Could not initialize payment' })
+  }
+}
+
+/**
+ * Pay then book (desk reservation only — no airline ticket issuance).
+ * Verifies Paystack → creates booking as paid/partial → sends reservation email.
+ */
+export async function completePaidBooking(req, res) {
+  try {
+    const body = req.body || {}
+    const paymentReference = String(body.paymentReference || body.paymentRef || '').trim()
+    const fareTotal = Number(body.fareTotal || body.amount || 0)
+    const holdAndFly = Boolean(body.holdAndFly)
+    const chargeAmount = Number(body.chargeAmount != null ? body.chargeAmount : body.amount || fareTotal)
+    const currency = String(body.currency || 'NGN').toUpperCase()
+
+    if (!paymentReference) return res.status(400).json({ msg: 'Payment reference is required' })
+    if (!body.email || !body.customerName) return res.status(400).json({ msg: 'Customer name and email are required' })
+    if (!(chargeAmount > 0)) return res.status(400).json({ msg: 'Charge amount must be greater than zero' })
+
+    const existing = await db.Booking.findOne({ where: { paymentRef: paymentReference } })
+    if (existing) {
+      let emailSent = false
+      let emailError = null
+      // Retries after a successful pay often hit this path — still try to deliver mail once.
+      if (existing.email && isEmailConfigured()) {
+        try {
+          await sendReservationEmail(mapBooking(existing))
+          emailSent = true
+          await writeLog('booking', 'info', `Reservation email resent for ${existing.reference}.`, existing.email)
+        } catch (err) {
+          emailError = err.message
+          await writeLog(
+            'booking',
+            'warn',
+            `Reservation email resend failed for ${existing.reference}: ${err.message}`,
+            existing.email,
+          )
+        }
+      }
+      return res.json({
+        booking: mapBooking(existing),
+        emailSent,
+        emailError,
+        duplicate: true,
+        msg: 'This payment was already linked to a reservation.',
+      })
+    }
+
+    const verified = await verifyPaystackTransaction(paymentReference, chargeAmount, currency)
+    const amountPaid = Number(verified.amount)
+    const balanceDue = Math.max(0, fareTotal - amountPaid)
+    const reference = String(body.reference || '').trim() || `NL${Date.now().toString(36).toUpperCase()}`
+
+    const booking = await db.Booking.create({
+      id: nid('bk'),
+      reference,
+      pnr: '',
+      kind: 'flight',
+      status: 'confirmed',
+      paymentStatus: balanceDue === 0 ? 'paid' : 'unpaid',
+      customerName: body.customerName,
+      email: body.email,
+      phone: body.phone || '',
+      route: body.route,
+      origin: body.origin || '',
+      destination: body.destination || '',
+      departDate: body.departDate || '',
+      returnDate: body.returnDate || '',
+      cabin: body.cabin || '',
+      amount: holdAndFly ? amountPaid : fareTotal,
+      currency,
+      paymentRef: verified.reference,
+      airline: body.airline || '',
+      orderId: '',
+      ticketNumbers: JSON.stringify([]),
+      passengers: JSON.stringify(body.passengers || []),
+      itinerary: JSON.stringify(body.itinerary || []),
+      notes:
+        body.notes ||
+        (holdAndFly
+          ? 'Hold & Fly deposit paid via Paystack. Desk booking only — not an airline ticket.'
+          : 'Paid via Paystack. Desk booking only — not an airline ticket.'),
+      lastSyncedAt: new Date(),
+      holdAndFly,
+      fareTotal,
+      amountPaid,
+      balanceDue,
+      refundStatus: 'none',
+      paidAt: new Date(),
+    })
+
+    await db.Payment.create({
+      id: nid('py'),
+      reference: verified.reference,
+      status: 'success',
+      amount: amountPaid,
+      email: body.email,
+      bookingId: booking.id,
+    })
+
+    await writeLog('booking', 'info', `Paid desk reservation ${booking.reference} via Paystack ${verified.reference}.`, body.email)
+    await addRemark(
+      booking.id,
+      'payment',
+      `Paystack ${verified.reference}: ${amountPaid} ${currency}. Desk booking only — no airline ticket issued.`,
+      body.email,
+    )
+
+    if (body.email) {
+      await db.Lead.create({
+        id: nid('ld'),
+        stage: balanceDue === 0 ? 'paid' : 'deposit',
+        name: body.customerName,
+        email: body.email,
+        phone: body.phone || '',
+        detail: body.route || booking.reference,
+        amount: fareTotal,
+      }).catch(() => undefined)
+    }
+
+    // Respond with booking first; email in background so Paystack success never hangs the browser.
+    res.json({
+      booking: mapBooking(booking),
+      emailSent: isEmailConfigured(),
+      emailQueued: isEmailConfigured(),
+      msg: 'Desk reservation confirmed. No airline ticket has been issued.',
+    })
+
+    if (isEmailConfigured()) {
+      sendReservationEmail(mapBooking(booking))
+        .then(function () {
+          return writeLog('booking', 'info', 'Reservation email sent for ' + booking.reference + '.', body.email)
+        })
+        .catch(function (err) {
+          console.error('[email] completePaidBooking failed:', err && err.message)
+          return writeLog(
+            'booking',
+            'warn',
+            'Reservation email failed for ' + booking.reference + ': ' + (err && err.message),
+            body.email,
+          )
+        })
+    }
+  } catch (err) {
+    res.status(400).json({ msg: err.message || 'Could not complete paid booking' })
+  }
 }
 
 export async function updateBooking(req, res) {
