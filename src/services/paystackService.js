@@ -110,6 +110,34 @@ export async function verifyPaystackTransaction(reference, expectedAmount, expec
   }
 }
 
+/**
+ * Refund a successful Paystack charge (full amount when amount omitted).
+ * @returns {{ success: true, reference: string, amount: number, raw: object }}
+ */
+export async function refundPaystackTransaction(reference, amount, currency = 'NGN') {
+  if (!reference) throw new Error('Payment reference is required to refund')
+  const body = {
+    transaction: String(reference).trim(),
+    currency: String(currency || 'NGN').toUpperCase(),
+  }
+  if (amount != null && Number(amount) > 0) {
+    body.amount = Math.round(Number(amount) * 100)
+  }
+  const res = await paystackRequest('/refund', 'POST', body)
+  const json = res.data || {}
+  if (res.status < 200 || res.status >= 300 || !json.status) {
+    throw new Error(json.message || `Paystack refund failed (HTTP ${res.status})`)
+  }
+  const data = json.data || {}
+  const tx = data.transaction || {}
+  return {
+    success: true,
+    reference: tx.reference || data.reference || reference,
+    amount: data.amount != null ? Number(data.amount) / 100 : Number(amount || 0),
+    raw: data,
+  }
+}
+
 export function paystackConfigured() {
   return Boolean((process.env.PAYSTACK_SECRET_KEY || '').trim())
 }

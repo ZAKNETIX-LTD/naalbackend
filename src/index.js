@@ -23,6 +23,7 @@ app.get('/api/health', (req, res) => res.json({ ok: true, service: 'naal-backend
 
 require('./routes/auth.js')(app)
 require('./routes/public.js')(app)
+require('./routes/amadeus.js')(app)
 require('./routes/admin.js')(app)
 require('./routes/user.js')(app)
 

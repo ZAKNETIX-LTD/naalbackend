@@ -310,6 +310,26 @@ export function renderReservationEmailHtml(booking) {
     passengers.filter(function (p) {
       return (p.type || 'adult') === 'adult'
     }).length || 1
+  const airlinePnr = String(booking.pnr || '').trim()
+  const ticketList = parseList(booking.ticketNumbers, [])
+    .map(function (t) {
+      return String(t || '').trim()
+    })
+    .filter(Boolean)
+  const statusLine = airlinePnr
+    ? ticketList.length
+      ? '<strong style="color:#111">Airline reservation confirmed</strong> — PNR <strong>' +
+        esc(airlinePnr) +
+        '</strong>, ticket(s) ' +
+        esc(ticketList.join(', ')) +
+        '.'
+      : '<strong style="color:#111">Airline reservation confirmed</strong> — PNR <strong>' +
+        esc(airlinePnr) +
+        '</strong>. Tickets may still be issued by the desk.'
+    : '<strong style="color:#111">This is a desk booking confirmation — not an airline e-ticket or PNR.</strong> ' +
+      (hold
+        ? 'Hold &amp; Fly deposit received; clear the balance with the desk before departure.'
+        : 'Payment was received; the airline could not confirm seats on this attempt. The desk will rebook or assist.')
 
   return (
     '<!DOCTYPE html>' +
@@ -390,10 +410,10 @@ export function renderReservationEmailHtml(booking) {
     '<p style="margin:14px 0 0;font-size:14px;line-height:1.6;color:#374151">Congratulations! Your booking with <strong>' +
     esc(BRAND) +
     '</strong> is confirmed. Your itinerary PDF is attached to this email.<br>' +
-    '<strong style="color:#111">This is a desk booking confirmation — not an airline e-ticket or PNR.</strong> ' +
-    (hold
-      ? 'Hold &amp; Fly deposit received; clear the balance with the desk before departure.'
-      : 'Airline tickets are issued later by the desk after ticketing.') +
+    statusLine +
+    (airlinePnr
+      ? '<br><span style="font-size:13px;color:#047857;font-weight:700">Airline PNR : ' + esc(airlinePnr) + '</span>'
+      : '') +
     '</p>' +
     '<p style="margin:12px 0 0;font-size:14px">' +
     '<a href="' +

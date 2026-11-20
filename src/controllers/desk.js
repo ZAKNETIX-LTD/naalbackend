@@ -7,8 +7,15 @@ import {
   paystackConfigured,
   paystackMode,
   paystackPublicKey,
+  refundPaystackTransaction,
   verifyPaystackTransaction,
 } from '../services/paystackService'
+import {
+  buildAmadeusOrderPayload,
+  extractAmadeusErrors,
+  extractTicketNumbersFromOrder,
+  parseAmadeusBookResponse,
+} from '../services/amadeusBookingHelper'
 import {
   displayName,
   like,
@@ -18,6 +25,8 @@ import {
   nid,
   parseJson,
 } from '../utils/helpers'
+
+const amadeus = require('../services/amadeus/amadeus.cjs.js')
 
 const Op = Sequelize.Op
 
@@ -305,26 +314,59 @@ export async function issueBooking(req, res) {
   const booking = await db.Booking.findByPk(req.params.id)
   if (!booking) return res.status(404).json({ msg: 'Booking not found' })
   const automatic = Boolean(req.body.automatic)
-  const tickets = (req.body.tickets || []).map((item) => String(item).trim()).filter(Boolean)
+  let tickets = (req.body.tickets || []).map((item) => String(item).trim()).filter(Boolean)
+  const actor = actorEmail(req)
+
   if (automatic && tickets.length === 0) {
-    await writeLog('booking', 'warn', `Automatic issuance blocked on ${booking.reference}.`, actorEmail(req))
-    return res.status(400).json({
-      msg: 'Automatic issuance is not live on this Amadeus desk. Enter ticket numbers manually.',
-    })
+    if (!amadeus.isAmadeusBookingEnabled(process.env)) {
+      await writeLog('booking', 'warn', `Automatic issuance blocked on ${booking.reference}.`, actor)
+      return res.status(400).json({
+        msg: 'Automatic issuance requires AMADEUS_BOOKING_ENABLED=true. Enter ticket numbers manually.',
+      })
+    }
+    if (!booking.orderId) {
+      return res.status(400).json({
+        msg: 'No Amadeus order id on this booking. Create a PNR first or enter ticket numbers manually.',
+      })
+    }
+    const config = amadeus.readAmadeusEnv(process.env)
+    if (!config) {
+      return res.status(503).json({ msg: 'Amadeus credentials are not configured.' })
+    }
+    try {
+      const issueRes = await amadeus.issueFlightOrder(config, booking.orderId)
+      if (!issueRes.ok) {
+        const detail = extractAmadeusErrors(issueRes.json) || `Issuance HTTP ${issueRes.status}`
+        await writeLog('booking', 'warn', `Issuance failed on ${booking.reference}: ${detail}`, actor)
+        return res.status(502).json({ msg: detail })
+      }
+      tickets = extractTicketNumbersFromOrder(issueRes.json)
+      if (tickets.length === 0) {
+        await addRemark(booking.id, 'ticket', 'Amadeus issuance succeeded but no ticket numbers returned.', actor)
+        await booking.update({ status: 'ticketed', lastSyncedAt: new Date() })
+        return res.json({
+          booking: mapBooking(await booking.reload()),
+          msg: 'Issuance reported success but no ticket numbers were returned — check Amadeus.',
+        })
+      }
+    } catch (err) {
+      await writeLog('booking', 'warn', `Issuance error on ${booking.reference}: ${err.message}`, actor)
+      return res.status(502).json({ msg: err.message || 'Amadeus issuance failed' })
+    }
   }
+
   if (tickets.length === 0) return res.status(400).json({ msg: 'Enter at least one ticket number.' })
   await booking.update({
     ticketNumbers: JSON.stringify(tickets),
     status: 'ticketed',
     lastSyncedAt: new Date(),
   })
-  const actor = actorEmail(req)
   await addRemark(booking.id, 'ticket', `Ticketed: ${tickets.join(', ')}`, actor)
   await writeLog(
     'booking',
     'info',
     `Ticketed ${booking.reference}: ${tickets.join(', ')}${req.body.emailPassenger ? ' · emailed' : ''}.`,
-    actorEmail(req),
+    actor,
   )
   res.json({ booking: mapBooking(await booking.reload()) })
 }
@@ -396,8 +438,10 @@ export async function initializePayment(req, res) {
 }
 
 /**
- * Pay then book (desk reservation only — no airline ticket issuance).
- * Verifies Paystack → creates booking as paid/partial → sends reservation email.
+ * Pay then book.
+ * When AMADEUS_BOOKING_ENABLED=true: airline PNR is required. On sell failure we refund
+ * Paystack and do not create a confirmed booking / confirmation email.
+ * When booking is disabled: desk reservation only (legacy).
  */
 export async function completePaidBooking(req, res) {
   try {
@@ -414,9 +458,17 @@ export async function completePaidBooking(req, res) {
 
     const existing = await db.Booking.findOne({ where: { paymentRef: paymentReference } })
     if (existing) {
+      if (existing.status === 'failed' || existing.status === 'cancelled') {
+        return res.status(422).json({
+          msg:
+            existing.notes ||
+            'This payment did not result in a confirmed airline booking. Search again or contact the desk.',
+          refunded: existing.refundStatus === 'refunded',
+          duplicate: true,
+        })
+      }
       let emailSent = false
       let emailError = null
-      // Retries after a successful pay often hit this path — still try to deliver mail once.
       if (existing.email && isEmailConfigured()) {
         try {
           await sendReservationEmail(mapBooking(existing))
@@ -446,12 +498,220 @@ export async function completePaidBooking(req, res) {
     const balanceDue = Math.max(0, fareTotal - amountPaid)
     const reference = String(body.reference || '').trim() || `NL${Date.now().toString(36).toUpperCase()}`
 
+    let pnr = ''
+    let orderId = ''
+    let ticketNumbers = []
+    let airlineBooked = false
+    let airlineBookError = null
+    let status = 'confirmed'
+    let notes =
+      body.notes ||
+      (holdAndFly
+        ? 'Hold & Fly deposit paid via Paystack.'
+        : 'Paid via Paystack.')
+
+    const bookingEnabled = amadeus.isAmadeusBookingEnabled(process.env)
+    const pricedOffer =
+      body.pricedOffer && typeof body.pricedOffer === 'object' ? body.pricedOffer : null
+
+    if (bookingEnabled && pricedOffer) {
+      const config = amadeus.readAmadeusEnv(process.env)
+      if (!config) {
+        airlineBookError = 'Amadeus credentials missing.'
+      } else {
+        try {
+          const autoIssue =
+            !holdAndFly && balanceDue === 0 && amadeus.isAmadeusAutoIssueEnabled(process.env)
+          // Hold PNR first (DELAY_TO_CANCEL) — matches Amadeus PDT proof with OPC TL.
+          // Ticket issuance is a separate call after the order exists.
+          let offerToBook =
+            typeof amadeus.sanitizeOfferForBooking === 'function'
+              ? amadeus.sanitizeOfferForBooking(pricedOffer)
+              : pricedOffer
+          try {
+            const priceRes = await amadeus.priceFlightOffers(config, [offerToBook])
+            const fresh =
+              priceRes &&
+              priceRes.data &&
+              priceRes.data.flightOffers &&
+              priceRes.data.flightOffers[0]
+            if (fresh) {
+              offerToBook =
+                typeof amadeus.sanitizeOfferForBooking === 'function'
+                  ? amadeus.sanitizeOfferForBooking(fresh)
+                  : fresh
+            }
+          } catch (priceErr) {
+            console.warn('[Amadeus] re-price before book:', priceErr && priceErr.message)
+          }
+
+          const orderData = buildAmadeusOrderPayload(
+            offerToBook,
+            body.passengers || [],
+            body.email,
+            body.phone || '',
+            { confirmTicketing: false },
+          )
+          const amadeusRes = await amadeus.createFlightOrder(config, orderData)
+          const parsed = parseAmadeusBookResponse(amadeusRes.json)
+          if (amadeusRes.ok && parsed.success) {
+            airlineBooked = true
+            pnr = parsed.pnr || ''
+            orderId = parsed.orderId || ''
+            ticketNumbers = parsed.ticketNumbers || []
+            notes = holdAndFly
+              ? `Hold & Fly deposit paid. Airline PNR ${pnr} held.`
+              : `Paid via Paystack. Airline PNR ${pnr}.`
+
+            if (autoIssue && orderId) {
+              try {
+                const issueRes = await amadeus.issueFlightOrder(config, orderId)
+                if (issueRes.ok) {
+                  const issued = extractTicketNumbersFromOrder(issueRes.json)
+                  if (issued.length) {
+                    ticketNumbers = issued
+                    status = 'ticketed'
+                    notes = `Paid via Paystack. Airline PNR ${pnr}. Tickets issued.`
+                  }
+                } else {
+                  const issueErr =
+                    extractAmadeusErrors(issueRes.json) || `Issuance HTTP ${issueRes.status}`
+                  console.warn('[Amadeus] auto-issue deferred:', issueErr)
+                  await writeLog(
+                    'booking',
+                    'warn',
+                    `PNR ${pnr} created; auto-issue deferred: ${issueErr}`,
+                    body.email,
+                  )
+                }
+              } catch (issueErr) {
+                console.warn('[Amadeus] auto-issue error:', issueErr && issueErr.message)
+              }
+            }
+          } else {
+            airlineBookError =
+              parsed.error ||
+              extractAmadeusErrors(amadeusRes.json) ||
+              `Airline booking failed (HTTP ${amadeusRes.status})`
+          }
+        } catch (bookErr) {
+          airlineBookError = (bookErr && bookErr.message) || 'Airline booking failed'
+        }
+      }
+    } else if (bookingEnabled && !pricedOffer) {
+      airlineBookError = 'No priced airline offer available to confirm seats.'
+    }
+
+    // Airline booking required: no PNR → refund and do not create a confirmed booking.
+    if (bookingEnabled && !airlineBooked) {
+      const reason =
+        airlineBookError ||
+        'The airline could not confirm seats for this fare.'
+      let refunded = false
+      let refundError = null
+      try {
+        await refundPaystackTransaction(verified.reference, amountPaid, currency)
+        refunded = true
+        await writeLog(
+          'booking',
+          'warn',
+          `Paystack ${verified.reference} refunded — airline book failed: ${reason}`,
+          body.email,
+        )
+      } catch (refundErr) {
+        refundError = (refundErr && refundErr.message) || 'Refund failed'
+        console.error('[paystack] refund after failed book:', refundError)
+        // Keep a failed ledger row only when money may still be held.
+        const failed = await db.Booking.create({
+          id: nid('bk'),
+          reference,
+          pnr: '',
+          kind: 'flight',
+          status: 'failed',
+          paymentStatus: 'paid',
+          customerName: body.customerName,
+          email: body.email,
+          phone: body.phone || '',
+          route: body.route,
+          origin: body.origin || '',
+          destination: body.destination || '',
+          departDate: body.departDate || '',
+          returnDate: body.returnDate || '',
+          cabin: body.cabin || '',
+          amount: amountPaid,
+          currency,
+          paymentRef: verified.reference,
+          airline: body.airline || '',
+          orderId: '',
+          ticketNumbers: JSON.stringify([]),
+          passengers: JSON.stringify(body.passengers || []),
+          itinerary: JSON.stringify(body.itinerary || []),
+          notes: `FAILED airline book (${reason}). Paystack refund failed: ${refundError}. Desk must refund manually.`,
+          lastSyncedAt: new Date(),
+          holdAndFly,
+          fareTotal,
+          amountPaid,
+          balanceDue: 0,
+          refundStatus: 'requested',
+          paidAt: new Date(),
+        })
+        await db.Payment.create({
+          id: nid('py'),
+          reference: verified.reference,
+          status: 'success',
+          amount: amountPaid,
+          email: body.email,
+          bookingId: failed.id,
+        }).catch(() => undefined)
+        await addRemark(
+          failed.id,
+          'system',
+          `Airline book failed: ${reason}. Auto-refund failed: ${refundError}`,
+          body.email,
+        )
+        await writeLog(
+          'booking',
+          'error',
+          `Failed book ${failed.reference}; refund pending for ${verified.reference}.`,
+          body.email,
+        )
+        return res.status(422).json({
+          msg: `Seats could not be confirmed (${reason}). Payment was received but the automatic refund failed — contact the desk with Paystack reference ${verified.reference}.`,
+          refunded: false,
+          airlineBookError: reason,
+          booking: mapBooking(failed),
+        })
+      }
+
+      await writeLog(
+        'booking',
+        'warn',
+        `No booking created for ${verified.reference}: ${reason}${refunded ? ' · refunded' : ''}`,
+        body.email,
+      )
+
+      return res.status(422).json({
+        msg: `Seats could not be confirmed with the airline (${reason}). Your payment has been refunded — please search again for another flight.`,
+        refunded: true,
+        airlineBookError: reason,
+        paymentReference: verified.reference,
+      })
+    }
+
+    if (!airlineBooked) {
+      notes =
+        notes +
+        (airlineBookError
+          ? ` Desk reservation — airline book pending (${airlineBookError}).`
+          : ' Desk booking only — not an airline ticket.')
+    }
+
     const booking = await db.Booking.create({
       id: nid('bk'),
       reference,
-      pnr: '',
+      pnr,
       kind: 'flight',
-      status: 'confirmed',
+      status,
       paymentStatus: balanceDue === 0 ? 'paid' : 'unpaid',
       customerName: body.customerName,
       email: body.email,
@@ -466,15 +726,11 @@ export async function completePaidBooking(req, res) {
       currency,
       paymentRef: verified.reference,
       airline: body.airline || '',
-      orderId: '',
-      ticketNumbers: JSON.stringify([]),
+      orderId,
+      ticketNumbers: JSON.stringify(ticketNumbers),
       passengers: JSON.stringify(body.passengers || []),
       itinerary: JSON.stringify(body.itinerary || []),
-      notes:
-        body.notes ||
-        (holdAndFly
-          ? 'Hold & Fly deposit paid via Paystack. Desk booking only — not an airline ticket.'
-          : 'Paid via Paystack. Desk booking only — not an airline ticket.'),
+      notes,
       lastSyncedAt: new Date(),
       holdAndFly,
       fareTotal,
@@ -493,11 +749,22 @@ export async function completePaidBooking(req, res) {
       bookingId: booking.id,
     })
 
-    await writeLog('booking', 'info', `Paid desk reservation ${booking.reference} via Paystack ${verified.reference}.`, body.email)
+    await writeLog(
+      'booking',
+      'info',
+      airlineBooked
+        ? `Paid booking ${booking.reference} · PNR ${pnr} via Paystack ${verified.reference}.`
+        : `Paid desk reservation ${booking.reference} via Paystack ${verified.reference}.`,
+      body.email,
+    )
     await addRemark(
       booking.id,
       'payment',
-      `Paystack ${verified.reference}: ${amountPaid} ${currency}. Desk booking only — no airline ticket issued.`,
+      airlineBooked
+        ? `Paystack ${verified.reference}: ${amountPaid} ${currency}. Airline PNR ${pnr}.`
+        : `Paystack ${verified.reference}: ${amountPaid} ${currency}. Desk only${
+            airlineBookError ? ` — ${airlineBookError}` : ''
+          }.`,
       body.email,
     )
 
@@ -513,12 +780,19 @@ export async function completePaidBooking(req, res) {
       }).catch(() => undefined)
     }
 
-    // Respond with booking first; email in background so Paystack success never hangs the browser.
+    const msg = airlineBooked
+      ? status === 'ticketed'
+        ? 'Payment confirmed. Airline tickets issued.'
+        : `Payment confirmed. Airline PNR ${pnr} created.`
+      : 'Desk reservation confirmed.'
+
     res.json({
       booking: mapBooking(booking),
       emailSent: isEmailConfigured(),
       emailQueued: isEmailConfigured(),
-      msg: 'Desk reservation confirmed. No airline ticket has been issued.',
+      airlineBooked,
+      airlineBookError,
+      msg,
     })
 
     if (isEmailConfigured()) {
