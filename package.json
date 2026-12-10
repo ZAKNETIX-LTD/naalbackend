@@ -7,7 +7,7 @@
     "clean": "rm -rf build && mkdir build",
     "dev": "nodemon --exec \"babel-node src/index.js\"",
     "test:email": "babel-node scripts/test-reservation-email.js",
-    "build-server": "babel -d ./build ./src -s",
+    "build-server": "babel -d ./build ./src -s && mkdir -p build/services/amadeus && cp -R src/services/amadeus/. build/services/amadeus/",
     "build": "npm run clean && npm run build-server",
     "start": "node ./build/index.js",
     "debug": "node --debug ./build/index.js"
